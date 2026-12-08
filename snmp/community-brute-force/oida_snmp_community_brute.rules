@@ -1,0 +1,92 @@
+# ============================================================================
+# SNMP Community Brute-Force Detection - Suricata Rules
+# ============================================================================
+# Detection comportementale d'un brute-force de community string SNMPv1/v2c :
+# un flux de get-request vers sysDescr (.1.3.6.1.2.1.1.1.0) ne differant que
+# par la community, jusqu'a en trouver une valide. Les regles matchent le
+# COMPORTEMENT, pas un outil : OIDA, onesixtyone, nmap snmp-brute, Metasploit
+# snmp_login ou un script maison produisent le meme motif.
+#
+# Capture de reference : oida_snmp_brute.pcapng
+#   oida snmp 127.0.0.1 -p 10161 -V 2c -C communities.txt --confirm
+#   (mock Net-SNMP, communities valides : public / private / SCADA / monitor)
+#
+# Ancrage BER (independant du port) :
+#   30 LL                                SEQUENCE
+#      02 01 01                          version = 1 (SNMPv2c)   <- offset 2, fixe
+#      04 LL <community>                 community (longueur variable)
+#      a0 LL                             PDU get-request (0xa0)
+#      ...
+#      06 08 2b 06 01 02 01 01 01 00     OID sysDescr            <- invariant
+#      05 00                             valeur NULL -> c'est une REQUETE
+#
+# Correlation via xbits (track ip_pair, expire 60s) : la regle volumetrique
+# pose le drapeau snmp_brute ; la regle de succes ne tire que si ce drapeau
+# est actif. NB : SNMP etant en UDP, le port source change a chaque tentative,
+# d'ou le suivi par paire d'IP plutot que par flux.
+#
+# Port de detection : 10161 (mock). Remplacer par 161 en production.
+# ============================================================================
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# REGLE 1 : get-request sysDescr - lecture de reconnaissance unitaire
+# Priorite : 3 (LOW) - bruit de fond, faible confiance seule
+# ──────────────────────────────────────────────────────────────────────────────
+# Matche un get-request SNMPv2c sur sysDescr. Un seul hit est peu significatif
+# (tout superviseur lit sysDescr), mais sert d'indicateur atomique et de brique
+# pour la regle volumetrique.
+# ──────────────────────────────────────────────────────────────────────────────
+
+alert udp any any -> any 10161 (\
+    msg:"SNMP sysDescr get-request (community recon/brute candidate)"; \
+    content:"|02 01 01|"; offset:2; depth:3; \
+    content:"|06 08 2b 06 01 02 01 01 01 00 05 00|"; \
+    classtype:attempted-recon; \
+    priority:3; \
+    sid:9999960; rev:1; \
+)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# REGLE 2 : brute-force - get-request sysDescr repetes depuis une meme source
+# Priorite : 2 (MEDIUM)
+# ──────────────────────────────────────────────────────────────────────────────
+# detection_filter : alerte a partir du 5e get-request sysDescr de la meme IP
+# source en 60 s. Un superviseur legitime lit sysDescr ~1 fois par cycle ; 5+
+# lectures rapprochees trahissent un balayage de communities.
+# xbits:set pose le drapeau snmp_brute sur la paire IP (rafraichi a chaque tir),
+# consomme par la regle de succes.
+# ──────────────────────────────────────────────────────────────────────────────
+
+alert udp any any -> any 10161 (\
+    msg:"SNMP community brute-force (repeated sysDescr gets from one source)"; \
+    content:"|06 08 2b 06 01 02 01 01 01 00 05 00|"; \
+    detection_filter:track by_src, count 5, seconds 60; \
+    xbits:set,snmp_brute,track ip_pair,expire 60; \
+    classtype:attempted-recon; \
+    priority:2; \
+    sid:9999961; rev:1; \
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REGLE 3 : CORRELATION - brute-force reussi (reponse valide de l'agent)
+# Priorite : 1 (CRITICAL)
+# ══════════════════════════════════════════════════════════════════════════════
+# Sens inverse (agent -> client) : une REPONSE sur sysDescr (pas de NULL 05 00,
+# l'OID est suivi d'une vraie valeur) alors que le drapeau snmp_brute est actif
+# => une community a ete acceptee pendant le brute. C'est l'alerte critique :
+# l'attaquant dispose desormais d'un acces SNMP valide (lecture, voire ecriture
+# si la community est en RW type 'private').
+# ══════════════════════════════════════════════════════════════════════════════
+
+alert udp any 10161 -> any any (\
+    msg:"SNMP CRITICAL - community brute-force succeeded (valid response after repeated gets)"; \
+    content:"|02 01 01|"; offset:2; depth:3; \
+    content:"|06 08 2b 06 01 02 01 01 01 00|"; \
+    xbits:isset,snmp_brute,track ip_pair; \
+    classtype:attempted-recon; \
+    priority:1; \
+    sid:9999962; rev:1; \
+)
